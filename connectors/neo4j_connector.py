@@ -157,22 +157,36 @@ class Neo4jConnector(Connector):
             return ["neo4j"]                                     # Community / restricted users: the default database
 
     # ---------------------------------------------------------------- plain errors
+    @staticmethod
+    def _detail(err: Exception) -> str:
+        """The underlying reason, which the driver often hides inside the outer error."""
+        parts, e, seen = [], err, 0
+        while e is not None and seen < 5:
+            t = " ".join(str(e).split())
+            if t and t not in parts:
+                parts.append(t)
+            e, seen = (e.__cause__ or e.__context__), seen + 1
+        return " <- ".join(parts)[:400] or type(err).__name__
+
     def explain(self, err: Exception) -> str:
         if isinstance(err, Friendly):
             return str(err)
-        t, low = str(err), str(err).lower()
+        t = self._detail(err); low = (str(err) + " " + t).lower()
         which = "old" if self.side == "SRC" else "new"
         if "unauthorized" in low or "authentication failure" in low or "autherror" in low or "credentials" in low:
             return (f"Wrong username or password for the {which} Neo4j. AuraDB: use the password from the credentials "
                     "file downloaded when the instance was created (or reset it on the instance card).")
+        if "certificate" in low or "ssl" in low or "tls" in low or "handshake" in low:
+            return (f"The {which} Neo4j was found, but the secure connection was rejected - usually a company network "
+                    "that inspects encrypted traffic (the browser accepts it, the Neo4j driver doesn't). Use a phone "
+                    "hotspot or home Wi-Fi, or ask IT to exclude *.databases.neo4j.io from SSL inspection. "
+                    f"Technical detail: {self._detail(err)}")
         if "routing" in low or "serviceunavailable" in low or "couldn't connect" in low or "failed to establish" in low \
                 or "connection refused" in low:
             return (f"Can't reach the {which} Neo4j. Check the Connection URI - AuraDB looks like "
                     "neo4j+s://xxxxxxxx.databases.neo4j.io, a local server bolt://localhost:7687. "
-                    "AuraDB Free pauses when idle: open console.neo4j.io and Resume the instance.")
-        if "certificate" in low or "ssl" in low:
-            return ("Secure-connection problem. Use neo4j+s:// for AuraDB. For a server with a self-signed "
-                    "certificate use neo4j+ssc:// or bolt+ssc://.")
+                    "AuraDB Free pauses when idle: open console.neo4j.io and Resume the instance. "
+                    f"Technical detail: {self._detail(err)}")
         if "unsupported administration command" in low or ("create database" in low and "support" in low) \
                 or "not available in community" in low:
             names = ", ".join(self._databases()) if getattr(self, "driver", None) else ""

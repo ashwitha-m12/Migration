@@ -53,7 +53,7 @@ def safe_name(name: str) -> str:
 
 class Connector(ABC):
     """
-    One connector = one platform (Snowflake, Azure, Databricks, AWS, GCP ...).
+    One connector = one platform (Snowflake, Azure, Neo4j, AWS, GCP ...).
 
     Settings come from environment variables / .env, named
         <SIDE>_<PREFIX>_<KEY>      e.g. SRC_SF_ACCOUNT, TGT_SF_ACCOUNT

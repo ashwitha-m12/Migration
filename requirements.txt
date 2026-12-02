@@ -12,8 +12,6 @@ azure-identity>=1.15
 azure-mgmt-datafactory>=10.0
 azure-mgmt-resource>=23.1,<25   # 25+ was split into separate packages
 
-# Databricks (only needed if you migrate Databricks)
-databricks-sdk>=0.20
 
 # Neo4j (only needed if you migrate Neo4j)
 neo4j>=5.20,<6

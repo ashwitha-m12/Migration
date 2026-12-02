@@ -81,7 +81,7 @@ def todo_list(results, title="Things you still need to do"):
         icon = ":red[●]" if r.status == "FAILED" else ":orange[●]"
         st.markdown(f"{icon} **{r.name}** - {r.message}")
         if r.action:
-            lang = "bash" if r.action.lstrip().startswith(("az ", "databricks ", "#")) else "sql"
+            lang = "bash" if r.action.lstrip().startswith(("az ", "#")) else "sql"
             st.code(r.action, language=lang)
 
 
