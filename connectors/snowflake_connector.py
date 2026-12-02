@@ -140,6 +140,11 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
             return (f"The {which} account identifier isn't right. In Snowsight run "
                     "SELECT CURRENT_ORGANIZATION_NAME()||'-'||CURRENT_ACCOUNT_NAME(); and paste the result "
                     "(looks like ABCDEFG-XY12345, not the short locator).")
+        if "certificate verify failed" in low or "ssl error" in low or "bad handshake" in low:
+            return (f"The {which} Snowflake account was found, but the secure connection was rejected. This usually "
+                    "means a company network that inspects encrypted traffic. The app already trusts the certificates "
+                    "Windows trusts, so: close the app and start it again with Start.bat; if it still fails, use a "
+                    "phone hotspot or home Wi-Fi, or ask IT to exclude *.snowflakecomputing.com from SSL inspection.")
         if "mfa" in low or "multi-factor" in low or "duo" in low:
             return f"The {which} account requires MFA: set Login type to 'username_password_mfa' and approve on your phone."
         if "is not allowed to access snowflake" in low or "network policy" in low:

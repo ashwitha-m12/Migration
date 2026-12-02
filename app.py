@@ -15,9 +15,11 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from core import engine, profiles
+from core.certs import use_system_certificates
 from core.registry import available, load
 
 load_dotenv()                         # optional: values from .env are used as starting values
+use_system_certificates()             # company networks: also trust the certificates Windows trusts
 st.set_page_config(page_title="Cloud Account Migration", page_icon=":material/move_up:", layout="wide")
 
 SIDES = {"SRC": "Old account (expiring)", "TGT": "New account"}

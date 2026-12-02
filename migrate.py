@@ -15,6 +15,7 @@ from collections import Counter
 from dotenv import load_dotenv
 
 from core import engine
+from core.certs import use_system_certificates
 from core.registry import PLUGINS
 
 
@@ -25,6 +26,7 @@ def summary(counts: dict, pkg) -> None:
 
 def main() -> int:
     load_dotenv()
+    use_system_certificates()
     p = argparse.ArgumentParser(description="Move your work from an expiring cloud account to a new one.")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("platforms")
