@@ -30,6 +30,8 @@ class Result:
     status: str          # OK | FAILED | MANUAL | SKIPPED
     message: str = ""
     action: str = ""     # exact command(s) for THIS account, shown in a copy box
+    detail: str = ""     # the full error message (and the statement that failed), shown on request
+    fix: str = ""        # what to do about a failure, in plain words (filled in by the engine if empty)
 
 
 @dataclass
@@ -125,6 +127,17 @@ class Connector(ABC):
         """Step-by-step 'where do I find these details' guide, from guides/<name>.md."""
         f = Path(__file__).resolve().parents[1] / "guides" / f"{cls.name}.md"
         return f.read_text(encoding="utf-8") if f.exists() else ""
+
+    def fix_hint(self, text: str) -> str:
+        """How to fix a failed item, from its full error text (core/fixes.py holds the rules)."""
+        from core.fixes import fix_for
+        return fix_for(self.name, text)
+
+    def fail(self, kind: str, name: str, err, prefix: str = "", action: str = "") -> Result:
+        """A FAILED result that keeps the whole error, not just its first line."""
+        full = str(err).strip()
+        short = " ".join(l.strip() for l in full.splitlines() if l.strip())
+        return Result(kind, name, FAILED, (prefix + short)[:300], action, detail=full)
 
     def explain(self, err: Exception) -> str:
         """Turn a raw error into what it means and what to do. Connectors add their own rules."""

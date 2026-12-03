@@ -25,6 +25,18 @@ def app(tmp_path, monkeypatch):
     return at
 
 
+def finish(at, timeout=30):
+    """Steps run in the background now: wait until the job is done, then redraw the page."""
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        at.run()
+        if not any("started at" in s.label for s in at.status):
+            return at
+        time.sleep(0.3)
+    raise AssertionError("step did not finish")
+
+
 def go(at, page):
     at.sidebar.radio[0].set_value(page).run()
     assert not at.exception, at.exception
@@ -54,6 +66,7 @@ def test_full_flow(app):
     assert set(ms.value) == {"SALES_DB", "HR_DB"}
     ms.set_value(["SALES_DB"]).run()
     [b for b in at.button if b.label == "Back up now"][0].click().run()
+    finish(at)
     assert not at.exception, at.exception
     assert any("Backup saved" in s.value for s in at.success)
 
@@ -61,11 +74,13 @@ def test_full_flow(app):
     go(at, "3. Restore")
     at.checkbox[0].check().run()
     [b for b in at.button if b.label == "Restore now"][0].click().run()
+    finish(at)
     assert any("Restore finished" in s.value for s in at.success)
 
     # 4. check
     go(at, "4. Check")
     [b for b in at.button if b.label == "Run check"][0].click().run()
+    finish(at)
     assert any("Everything matches" in s.value for s in at.success)
 
     # reports

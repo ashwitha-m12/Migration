@@ -21,13 +21,32 @@ def _stamp() -> str:
 def _checksums(pkg: Path) -> dict:
     out = {}
     for p in sorted(pkg.rglob("*")):
-        if p.is_file() and p.name not in ("manifest.json", INCOMPLETE) and not p.name.startswith("report_"):
+        if p.is_file() and p.name not in ("manifest.json", INCOMPLETE) and not p.name.startswith(("report_", "undo_")):
             h = hashlib.sha256()
             with open(p, "rb") as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
                     h.update(chunk)
             out[p.relative_to(pkg).as_posix()] = h.hexdigest()
     return out
+
+
+STATEMENT_MARK = "\n\nStatement that failed:\n"
+
+
+def error_text(r: Result) -> str:
+    """The error itself, without the statement that was attached to it."""
+    return (r.detail or r.message).split(STATEMENT_MARK)[0]
+
+
+def add_fixes(c, results: list[Result]) -> list[Result]:
+    """Give every failure a plain-English 'how to fix it'."""
+    for r in results:
+        if r.status == FAILED and not r.fix:
+            try:
+                r.fix = c.fix_hint(error_text(r))
+            except Exception:
+                pass
+    return results
 
 
 def write_report(pkg: Path, op: str, platform: str, results: list[Result]) -> dict:
@@ -41,8 +60,13 @@ def write_report(pkg: Path, op: str, platform: str, results: list[Result]) -> di
             lines += [f"## {title}", ""]
             for r in items:
                 lines.append(f"- `{r.kind}` **{r.name}** - {r.message}")
+                if r.fix:
+                    lines.append(f"  - **How to fix:** {r.fix}")
                 if r.action:
                     lines += ["", "  ```", *[f"  {a}" for a in r.action.splitlines()], "  ```", ""]
+                if r.detail and r.detail != r.message:
+                    lines += ["", "  Full error message:", "", "  ```", *[f"  {a}" for a in r.detail.splitlines()],
+                              "  ```", ""]
             lines.append("")
     lines += ["## All items", "", "| Status | Kind | Name | Message |", "|---|---|---|---|"]
     lines += [f"| {r.status} | {r.kind} | {r.name} | {r.message.replace('|', '/')} |" for r in results]
@@ -91,7 +115,7 @@ def backup(platform: str, out_root: str = "Migration_Backups", log=print):
         inv = c.discover()
         (pkg / "inventory.json").write_text(json.dumps([asdict(r) for r in inv], indent=2, default=str))
         log(f"Found {len(inv)} resources. Backing up ...")
-        results = c.backup(pkg)
+        results = add_fixes(c, c.backup(pkg))
     finally:
         c.close()
     manifest = {"platform": platform, "tool_version": TOOL_VERSION,
@@ -122,8 +146,11 @@ def restore(pkg, log=print, only=None):
     if only:
         c.only_parts = set(only)
     try:
+        if hasattr(c, "snapshot") and not only:
+            log("Recording what the new account has now (for Undo restore) ...")
+            c.snapshot(pkg)
         log(f"Restoring {platform} into the new account ...")
-        results = c.restore(pkg)
+        results = add_fixes(c, c.restore(pkg))
     finally:
         c.close()
     return platform, results, write_report(pkg, "restore", platform, results)
@@ -135,10 +162,28 @@ def validate(pkg, log=print):
     c = _open(platform, "TGT", log)
     try:
         log("Comparing old (from backup) vs new account ...")
-        results = c.validate(pkg)
+        results = add_fixes(c, c.validate(pkg))
     finally:
         c.close()
     return platform, results, write_report(pkg, "validate", platform, results)
+
+
+def can_undo(pkg) -> bool:
+    return any(Path(pkg).glob("undo_*.json"))
+
+
+def undo_restore(pkg, log=print):
+    """Disaster recovery: remove what the last restore created in the new account (see connector.undo)."""
+    pkg = Path(pkg)
+    platform = verify(pkg)["platform"]
+    c = _open(platform, "TGT", log)
+    try:
+        if not hasattr(c, "undo"):
+            raise RuntimeError(f"Undo restore isn't available for {platform} yet.")
+        results = add_fixes(c, c.undo(pkg))
+    finally:
+        c.close()
+    return platform, results, write_report(pkg, "undo", platform, results)
 
 
 def list_packages(out_root: str = "Migration_Backups", platform: str | None = None) -> list[dict]:

@@ -32,12 +32,12 @@ The same guides are in the `guides` folder.
 | Step | What you do |
 |---|---|
 | **1. Accounts** | Pick the platform. Fill in the **old account** and the **new account**, then click **Test connection** for each. Click **Save profile** to reuse the details next time. |
-| **2. Back up** | Click **Scan old account**, untick anything you don't want, then click **Back up now**. The backup is saved on your computer in `Migration_Backups`. |
-| **3. Restore** | Pick the backup, tick the confirmation box, then click **Restore now**. The list under "Things you still need to do" shows the few manual steps (for example approving an Azure link). |
+| **2. Back up** | Click **Scan old account**. **What will be migrated** shows every database, its schemas and the objects in each (tables, dynamic tables, views, streams, pipes, tasks, stages, procedures, Streamlit apps ...). Untick any database you don't want, then click **Back up now**. The backup is saved on your computer in `Migration_Backups`. |
+| **3. Restore** | Pick the backup, tick the confirmation box, then click **Restore now**. **What failed and how to fix it** lists every failure with the reason, the fix and the full error message. "Things you still need to do" shows the few manual steps (for example approving an Azure link). Not what you expected? **Undo restore** puts the new account back the way it was before the restore (Snowflake). |
 | **4. Check** | Click **Run check**. Every object, row count and a fingerprint of every table's data are compared. Green means it matches. |
 | **Backups & reports** | Read any past report, or open the backup folder. |
 
-You can back up today and restore days later, even after the old account has closed.
+You can back up today and restore days later, even after the old account has closed. Results stay on each page while you move between pages.
 
 ### Where things are stored
 - **Backups:** `Migration_Backups\<platform>_<date_time>` inside this folder. Keep them; they are your offline copy.

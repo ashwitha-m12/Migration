@@ -30,7 +30,10 @@ warnings.filterwarnings("ignore", category=FutureWarning, module="snowflake")
 TOOL_TAG = "cloud-account-migration"
 SYSTEM_DBS = {"SNOWFLAKE", "SNOWFLAKE_SAMPLE_DATA"}
 SYSTEM_ROLES = {"ACCOUNTADMIN", "SECURITYADMIN", "SYSADMIN", "USERADMIN", "PUBLIC", "ORGADMIN"}
-DETAIL_KINDS = ("views", "stages", "file formats", "sequences", "streams", "tasks", "pipes")
+DETAIL_KINDS = ("views", "stages", "file formats", "sequences", "streams", "tasks", "pipes", "dynamic tables")
+TREE_ONLY_KINDS = ("streamlits", "notebooks", "alerts")       # shown in the tree; checked by the census
+TREE_ORDER = ("tables", "dynamic tables", "views", "streams", "pipes", "tasks", "stages", "file formats", "sequences",
+              "procedures", "functions", "streamlits", "notebooks", "alerts")
 
 
 def ident(name: str) -> str:
@@ -72,6 +75,29 @@ def continue_identity(stmt: str, id_map: dict, done: list) -> str:
                 done.append(f"{it['table'].split('.')[-1]}.{it['column']} from {it['next']}")
                 break
     return stmt
+
+
+_OBJ_RE = re.compile(r"(?is)^\s*(?:create|alter)\s+(?:or\s+replace\s+)?(?:secure\s+|transient\s+|temporary\s+|recursive\s+)*"
+                     r"((?:dynamic\s+|external\s+|materialized\s+|event\s+|iceberg\s+)?[a-z]+(?:\s+(?:format|policy|integration|function))?)"
+                     r"\s+(?:if\s+not\s+exists\s+)?([^\s(]+)")
+
+
+_PART_RE = re.compile(r'"(?:[^"]|"")*"|[^."\s]+')
+
+
+def _schema_of(name: str) -> str | None:
+    """'"DB"."S"."X"' or DB.S.X -> '"DB"."S"' (None if the name isn't fully qualified)."""
+    parts = _PART_RE.findall(name or "")
+    if len(parts) < 3:
+        return None
+    q = lambda x: x if x.startswith('"') else '"' + x.upper() + '"'
+    return f"{q(parts[0])}.{q(parts[1])}"
+
+
+def _object_of(stmt: str) -> str:
+    """'CREATE OR REPLACE VIEW DB.S.V AS ...' -> 'view DB.S.V' (so a failure names the object, not the database)."""
+    m = _OBJ_RE.match(stmt or "")
+    return f"{' '.join(m.group(1).lower().split())} {m.group(2)}" if m else ""
 
 
 def first_line(err: Exception) -> str:
@@ -194,7 +220,7 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
         d["tables"] = [r for r in self._show("TABLES", db)
                        if r.get("is_external", "N") != "Y" and r.get("is_dynamic", "N") != "Y"
                        and (r.get("kind") or "TABLE") != "TEMPORARY"]
-        for what in DETAIL_KINDS:
+        for what in DETAIL_KINDS + TREE_ONLY_KINDS:
             d[what] = self._show(what.upper(), db)
         d["procedures"] = [r for r in self._show("PROCEDURES", db) if r.get("is_builtin", "N") != "Y"]
         d["functions"] = self._show("USER FUNCTIONS", db)
@@ -229,7 +255,11 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
         self.inv = {db: self._db_detail(db) for db in self._databases()}
         res = []
         for db, d in self.inv.items():
-            res.append(Resource("database", db, {k: len(v) for k, v in d.items()}))
+            tree = {sch: {} for sch in d["schemas"]}
+            for kind in TREE_ORDER:
+                for r in d.get(kind, []):
+                    tree.setdefault(r.get("schema_name") or "PUBLIC", {}).setdefault(kind, []).append(r["name"])
+            res.append(Resource("database", db, {**{k: len(v) for k, v in d.items()}, "tree": tree}))
             for t in d["tables"]:
                 res.append(Resource("table", f"{db}.{t['schema_name']}.{t['name']}", {"rows": t.get("rows")}))
         for w in self._warehouses():
@@ -283,7 +313,7 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                     n += 1
                 R.append(Result("role", role, OK, f"{n} grants captured"))
             except Exception as e:
-                R.append(Result("role", role, FAILED, first_line(e)))
+                R.append(self.fail("role", role, e))
         (base / "roles.sql").write_text("\n".join(f"CREATE ROLE IF NOT EXISTS {ident(r)};" for r in roles))
         (base / "grants.sql").write_text("\n".join(grants))
 
@@ -324,13 +354,17 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                 (base / "databases" / f"{safe_name(db)}.sql").write_text(ddl, encoding="utf-8")
                 R.append(Result("database", db, OK, ", ".join(f"{len(v)} {k}" for k, v in d.items() if v)))
             except Exception as e:
-                R.append(Result("database", db, FAILED, first_line(e)))
+                R.append(self.fail("database", db, e))
             if d["tasks"]:
                 R.append(Result("tasks", db, OK,
                                 f"{len(d['tasks'])} task(s) saved - created switched off; restore gives the command to start them"))
 
         # 4b. everything else in the account: census, users, monitors, parameters, policies, tags, apps ...
         census = self._census(list(self.inv))
+        for kind in ("streamlits", "notebooks"):       # the account-wide SHOW can miss these; the per-database scan doesn't
+            found = {f"{db}.{r['schema_name']}.{r['name']}" for db, d in self.inv.items() for r in d.get(kind, [])}
+            if found:
+                census[kind.upper()] = sorted(set(census.get(kind.upper(), [])) | found)
         R += self._backup_extras(base, census, "\n".join(all_ddl))
         R += self._backup_apps(base, census)
 
@@ -368,8 +402,47 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                                     "source_type": r.get("source_type") or "",
                                     "ddl": self.scalar(f"SELECT GET_DDL('STREAM', {lit(sfq)}, TRUE)")})
                 except Exception as e:
-                    R.append(Result("stream", sfq, FAILED, f"could not read its definition: {first_line(e)}"))
+                    R.append(self.fail("stream", sfq, e, "could not read its definition: "))
         (base / "streams.json").write_text(json.dumps(streams, indent=2))
+
+        # 4d. dynamic tables and pipes: also created AFTER the data load, so they start from the restored rows
+        dts, pipes = [], []
+        for db, d in self.inv.items():
+            for r in d.get("dynamic tables", []):
+                dfq = fq(db, r["schema_name"], r["name"])
+                ddl = ""
+                for sql in (f"SELECT GET_DDL('DYNAMIC_TABLE', {lit(dfq)}, TRUE)", f"SELECT GET_DDL('TABLE', {lit(dfq)}, TRUE)"):
+                    try:
+                        ddl = self.scalar(sql) or ""
+                        break
+                    except Exception:
+                        continue
+                ddl = ddl or (r.get("text") or "")
+                if ddl:
+                    dts.append({"fq": dfq, "ddl": ddl, "warehouse": r.get("warehouse") or ""})
+                else:
+                    R.append(Result("dynamic table", dfq, FAILED, "could not read its definition"))
+            for r in d.get("pipes", []):
+                pfq = fq(db, r["schema_name"], r["name"])
+                try:
+                    ddl = self.scalar(f"SELECT GET_DDL('PIPE', {lit(pfq)}, TRUE)") or ""
+                except Exception:
+                    ddl = ""
+                auto = bool(r.get("notification_channel"))
+                if not ddl and r.get("definition"):
+                    ddl = (f"CREATE OR REPLACE PIPE {pfq}" + (" AUTO_INGEST=TRUE" if auto else "")
+                           + (f" INTEGRATION={lit(r['integration'])}" if r.get("integration") else "")
+                           + f" AS {r['definition']}")
+                if ddl:
+                    pipes.append({"fq": pfq, "ddl": ddl, "auto_ingest": auto})
+                else:
+                    R.append(Result("pipe", pfq, FAILED, "could not read its definition"))
+        (base / "dynamic_tables.json").write_text(json.dumps(dts, indent=2))
+        (base / "pipes.json").write_text(json.dumps(pipes, indent=2))
+        if dts:
+            R.append(Result("dynamic tables", f"{len(dts)} dynamic table(s)", OK, "saved - created after the data load"))
+        if pipes:
+            R.append(Result("pipes", f"{len(pipes)} pipe(s)", OK, "saved - created after stages and data"))
 
         self.log("Saving stages and their files ...")
         # 5. stages (+ files inside internal stages)
@@ -399,7 +472,7 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                         entry["files_dir"] = rel.as_posix()
                         R.append(Result("stage", name, OK, f"internal stage, {n} file(s) saved"))
                     except Exception as e:
-                        R.append(Result("stage", name, FAILED, first_line(e)))
+                        R.append(self.fail("stage", name, e))
                 else:
                     R.append(Result("stage", name, OK, "external stage definition saved"))
                 stages.append(entry)
@@ -428,7 +501,7 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                         files = self._export_table(name, entry["stage"], base / rel)
                         R.append(Result("table", name, OK, f"{entry['rows']:,} rows exported ({files} file(s))"))
                 except Exception as e:
-                    R.append(Result("table", name, FAILED, first_line(e)))
+                    R.append(self.fail("table", name, e))
                 tables.append(entry)
         (base / "tables.json").write_text(json.dumps(tables, indent=2))
         try:
@@ -449,11 +522,18 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
             local_root = base / "workspaces" / safe_name(w["name"])
             files, failed, version, errors = [], [], "head", {}
             try:
-                for row in self.q(f"LIST {lit(root + 'versions/head/')}"):
+                listed, seen_rel = [], set()
+                for v in ("head", "live"):                               # newer projects (e.g. Streamlit) may only
+                    try:                                                 # show up under one of the two
+                        listed += self.q(f"LIST {lit(root + f'versions/{v}/')}")
+                    except Exception as e:
+                        errors[f"(list {v})"] = first_line(e)[:200]
+                for row in listed:
                     m = re.search(r"versions/([^/]+)/(.*)$", row.get("name", ""))
-                    if not m:
+                    if not m or m.group(2) in seen_rel:
                         continue
                     version, rel = m.group(1), m.group(2)                # Snowflake reports e.g. versions/live/...
+                    seen_rel.add(rel)
                     if not rel or rel.endswith("/") or rel.endswith(".folder") or rel.startswith((".temp/", ".snowflake/")):
                         continue                                         # Snowsight's own UI files, not your work
                     dest = local_root.joinpath(*[safe_name(x) for x in rel.split("/")[:-1]])
@@ -467,15 +547,19 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                 saved.append({**w, "files": files, "dir": local_root.relative_to(base).as_posix()})
                 if errors:
                     (base / "workspace_errors.json").write_text(json.dumps(errors, indent=2))
+                if not listed and errors:
+                    raise RuntimeError(" | ".join(f"{k} {v}" for k, v in errors.items()))
                 if failed:
-                    first = next(iter(errors.values()))
+                    first = errors[failed[0]]
                     R.append(Result("workspace", w["name"], FAILED,
                                     f"{len(files)} downloaded; {len(failed)} could not be, e.g. {failed[0]} -> "
                                     f"{first[:300]}  (all errors: snowflake/workspace_errors.json)"))
                 else:
-                    R.append(Result("workspace", w["name"], OK, f"{len(files)} worksheet/file(s) downloaded"))
+                    apps = sorted({f.split("/")[0] for f in files if f.endswith("snowflake.yml") and "/" in f})
+                    R.append(Result("workspace", w["name"], OK, f"{len(files)} worksheet/file(s) downloaded"
+                                    + (f", including Streamlit project(s): {', '.join(apps)}" if apps else "")))
             except Exception as e:
-                R.append(Result("workspace", w["name"], FAILED, first_line(e)))
+                R.append(self.fail("workspace", w["name"], e))
         (base / "workspaces.json").write_text(json.dumps(saved, indent=2))
         return R
 
@@ -610,6 +694,8 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
         pending: list[list] = []          # [kind, name, statement, error]
 
         skip_streams = (base / "streams.json").exists()
+        late = re.compile(r"(?is)^create\s+(or\s+replace\s+)?(transient\s+)?(dynamic\s+table|pipe)\b")
+        skip_late = (base / "dynamic_tables.json").exists()
         id_map: dict = {}
         id_file = base / "identity.json"
         for it in (json.loads(id_file.read_text()) if id_file.exists() else []):
@@ -623,11 +709,13 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                     stmt = continue_identity(stmt, id_map, id_done)
                 if skip_streams and re.match(r"(?is)^create\s+(or\s+replace\s+)?stream\b", stmt):
                     continue                    # streams are created after the data load (step 7b)
+                if skip_late and late.match(stmt):
+                    continue                    # dynamic tables and pipes too (step 7b)
                 if stmt and stmt != ";":
                     try:
                         self.q(stmt)
                     except Exception as e:
-                        pending.append([kind, name, stmt, first_line(e)])
+                        pending.append([kind, name, stmt, str(e)])
 
         def read(f):
             p = base / f
@@ -668,31 +756,30 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
         stages = json.loads(read("stages.json") or "[]")
         for s in stages:
             if not s.get("needs_credentials"):
-                run(s["sql"], "stage", s["fq"])
+                try:
+                    self.q_in(self.apply_rewrites(s["sql"]), s["fq"])
+                except Exception as e:
+                    pending.append(["stage", s["fq"], s["sql"], str(e)])
 
         # 5. retry what failed because a dependency didn't exist yet (views on views, pipes on stages ...)
-        for _ in range(4):
-            if not pending:
-                break
-            todo = pending[:]
-            pending.clear()
-            for kind, name, stmt, _err in todo:
-                try:
-                    self.q(stmt)
-                except Exception as e:
-                    pending.append([kind, name, stmt, first_line(e)])
-            if len(pending) == len(todo):
-                break
+        def retry_pending():
+            for _ in range(4):
+                if not pending:
+                    break
+                todo = pending[:]
+                pending.clear()
+                for kind, name, stmt, _err in todo:
+                    try:
+                        self.q_in(stmt, _object_of(stmt).split(" ")[-1] if _object_of(stmt) else name)
+                    except Exception as e:
+                        pending.append([kind, name, stmt, str(e)])
+                if len(pending) == len(todo):
+                    break
+        retry_pending()
 
         if id_done:
             R.append(Result("identity columns", f"{len(id_done)} column(s)", OK,
                             "counters continue after the old highest ID: " + ", ".join(id_done[:6])))
-        for f in db_files:
-            n = sum(1 for p in pending if p[0] == "database" and p[1] == f.stem)
-            R.append(Result("database", f.stem, OK if n == 0 else FAILED,
-                            "all objects created" if n == 0 else f"{n} statement(s) failed - see below"))
-        for kind, name, stmt, err in pending:
-            R.append(Result(kind, name, FAILED, f"{err}  ::  {' '.join(stmt.split())[:160]}"))
 
         # 6. files of internal stages
         for s in stages:
@@ -706,7 +793,7 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                         self.q(f"PUT {lit(file_url(p))} {target} AUTO_COMPRESS=FALSE OVERWRITE=TRUE")
                     R.append(Result("stage", s["fq"], OK, f"{len(files)} file(s) uploaded"))
                 except Exception as e:
-                    R.append(Result("stage", s["fq"], FAILED, first_line(e)))
+                    R.append(self.fail("stage", s["fq"], e))
 
         # 7. table data
         for t in json.loads(read("tables.json") or "[]"):
@@ -733,11 +820,24 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
                                         f"column {col} mixes JSON and plain text - check it after restore"))
                 R.append(Result("table", t["fq"], OK, f"{t['rows']:,} rows loaded{note}"))
             except Exception as e:
-                R.append(Result("table", t["fq"], FAILED, first_line(e)))
+                R.append(self.fail("table", t["fq"], e))
 
         # 7b. streams: created now, after every table, view and row exists, so they start empty
         #     (a fresh pipeline won't re-process the restored rows)
+        R += self._restore_late(base, "dynamic_tables.json", "dynamic table")
+        retry_pending()                         # views that read a dynamic table can be created now
         R += self._restore_streams(base)
+        R += self._restore_late(base, "pipes.json", "pipe")
+        retry_pending()
+
+        for f in db_files:                      # one line per database; each failed object gets its own line
+            if not any(p[0] == "database" and p[1] == f.stem for p in pending):
+                R.append(Result("database", f.stem, OK, "all objects created"))
+        from core.engine import STATEMENT_MARK
+        for kind, name, stmt, err in pending:
+            what = _object_of(stmt) or name
+            R.append(Result(kind, what, FAILED, first_line(Exception(err)),
+                            detail=err.strip() + STATEMENT_MARK + stmt.strip()))
 
         # 8. notebooks / Streamlit apps, then worksheets back into Workspaces
         R += self._restore_apps(base)
@@ -844,6 +944,51 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
         return ("created - run DESC INTEGRATION " + name + " in the new account and follow its consent / "
                 "permission values so Snowflake can read your cloud storage.")
 
+    def q_in(self, stmt: str, name: str):
+        """Run a statement from inside its own schema, so short names in it (RAW.MY_FORMAT, ON TABLE CUSTOMERS)
+        point at the right database - not at whichever database was used last."""
+        sch = _schema_of(name)
+        if sch:
+            try:
+                self.q(f"USE SCHEMA {sch}")
+            except Exception:
+                pass
+        return self.q(stmt)
+
+    def _restore_late(self, base: Path, file: str, kind: str) -> list[Result]:
+        """Dynamic tables / pipes: created after tables, data and stages exist, with retries for chains."""
+        from core.engine import STATEMENT_MARK
+        f = base / file
+        if not f.exists():
+            return []
+        todo, errors, R = json.loads(f.read_text()), {}, []
+        total = len(todo)
+        for _ in range(4):                     # a dynamic table may read another dynamic table
+            left = []
+            for it in todo:
+                try:
+                    self.q_in(self.apply_rewrites(it["ddl"]), it["fq"])
+                except Exception as e:
+                    errors[it["fq"]] = str(e)
+                    left.append(it)
+            if len(left) == len(todo):
+                break
+            todo = left
+        done = total - len(todo)
+        if done:
+            R.append(Result(kind + "s", f"{done} {kind}(s)", OK,
+                            "created after the data load" + (" - they refresh from the restored rows" if kind == "dynamic table" else "")))
+        for it in todo:
+            err = errors.get(it["fq"], "")
+            R.append(Result(kind, it["fq"], FAILED, first_line(Exception(err)), detail=err + STATEMENT_MARK + it["ddl"]))
+        auto = [it["fq"] for it in json.loads(f.read_text()) if it.get("auto_ingest") and it["fq"] not in errors]
+        if auto:
+            R.append(Result("pipe", f"{len(auto)} auto-ingest pipe(s)", MANUAL,
+                            "created, but your cloud storage must send its file notifications to the NEW account. "
+                            "Run this, copy each notification_channel into the bucket's event notification settings:",
+                            "SHOW PIPES;"))
+        return R
+
     def _restore_streams(self, base: Path) -> list[Result]:
         f = base / "streams.json"
         if not f.exists():                     # backups made by older versions: reset what exists
@@ -854,7 +999,7 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
             left = []
             for st_ in todo:
                 try:
-                    self.q(self.apply_rewrites(st_["ddl"]))
+                    self.q_in(self.apply_rewrites(st_["ddl"]), st_["fq"])
                 except Exception as e:
                     errors[st_["fq"]] = str(e)
                     left.append(st_)
@@ -871,10 +1016,11 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
             if "change tracking" in low or "change_tracking" in low:
                 why = f"its source {src} needs change tracking. Run: ALTER TABLE <each table under it> SET CHANGE_TRACKING = TRUE; then re-run restore."
             elif "does not exist" in low or "not authorized" in low:
-                why = f"its source {src} doesn't exist in the new account (check that it was restored without errors above)."
+                why = (f"Snowflake couldn't find its source {src}. If that object restored without errors above, "
+                       "press Restore again; otherwise fix that object first.")
             else:
                 why = first_line(Exception(err))
-            R.append(Result("stream", st_["fq"], FAILED, why))
+            R.append(Result("stream", st_["fq"], FAILED, why, detail=err))
         return R
 
     def _reset_streams_legacy(self, base: Path) -> list[Result]:
@@ -894,6 +1040,68 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
             R.append(Result("streams", f"{n} stream(s)", OK, "reset after loading data"))
         return R
 
+    # ------------------------------------------------------------ undo restore
+    UNDO_KINDS = (("DATABASES", "DATABASE", " CASCADE"), ("WAREHOUSES", "WAREHOUSE", ""), ("USERS", "USER", ""),
+                  ("ROLES", "ROLE", ""), ("RESOURCE MONITORS", "RESOURCE MONITOR", ""), ("INTEGRATIONS", "INTEGRATION", ""))
+
+    def _undo_file(self, pkg: Path) -> Path:
+        return pkg / f"undo_{safe_name((self.env('ACCOUNT') or 'account').upper())}.json"
+
+    def _names(self, show: str) -> list[str]:
+        try:
+            return [r["name"] for r in self.q(f"SHOW {show}")]
+        except Exception:
+            return []
+
+    def snapshot(self, pkg: Path) -> None:
+        """Before a restore: remember what the new account already has, so Undo removes only what we add."""
+        f = self._undo_file(pkg)
+        if f.exists():                          # restore pressed again: keep the state from BEFORE the first one
+            return
+        state = {t: self._names(t) for t, _, _ in self.UNDO_KINDS}
+        state["_time"] = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+        f.write_text(json.dumps(state, indent=2))
+
+    def undo(self, pkg: Path) -> list[Result]:
+        """Disaster recovery: drop what the restore created (only names that came from this backup)."""
+        f = self._undo_file(pkg)
+        if not f.exists():
+            return [Result("undo", "new account", FAILED, "There is no record of a restore from this backup into "
+                           "this account, so there is nothing to undo.")]
+        before = json.loads(f.read_text())
+        census_f = pkg / "snowflake" / "census.json"
+        census = json.loads(census_f.read_text()) if census_f.exists() else {}
+        census.setdefault("DATABASES", list(json.loads((pkg / "snowflake" / "inventory_detail.json").read_text())))
+        me = (self.scalar("SELECT CURRENT_USER()") or "").upper()
+        my_wh = (self.scalar("SELECT CURRENT_WAREHOUSE()") or "").upper()
+        R, failed = [], 0
+        for show, word, extra in self.UNDO_KINDS:
+            from_backup = {n.upper() for n in census.get(show, [])}
+            had = {n.upper() for n in before.get(show, [])}
+            for n in self._names(show):
+                u = n.upper()
+                if u in had or u not in from_backup or (show == "USERS" and u == me) \
+                        or (show == "WAREHOUSES" and u == my_wh) or (show == "ROLES" and u in SYSTEM_ROLES):
+                    continue
+                try:
+                    self.q(f"DROP {word} IF EXISTS {ident(n)}{extra}")
+                    note = (f" - can be brought back for a day with UNDROP DATABASE {ident(n)};" if word == "DATABASE" else "")
+                    R.append(Result(word.lower(), n, OK, "removed" + note))
+                except Exception as e:
+                    failed += 1
+                    R.append(self.fail(word.lower(), n, e, "could not remove: "))
+        kept = [d for d in census.get("DATABASES", []) if d.upper() in {x.upper() for x in before.get("DATABASES", [])}]
+        if kept:
+            R.append(Result("database", ", ".join(kept), MANUAL,
+                            "these databases already existed before the restore, so they were kept. Objects the restore "
+                            "replaced inside them can be recovered with Time Travel, e.g.:",
+                            "SHOW TABLES HISTORY IN DATABASE <name>;\nUNDROP TABLE <name>.<schema>.<table>;"))
+        if not R:
+            R.append(Result("undo", "new account", OK, "nothing to remove - the account is as it was before the restore"))
+        if not failed:
+            f.unlink()                          # the next restore records a fresh 'before' state
+        return R
+
     # ----------------------------------------------------------------- validate
     def validate(self, pkg: Path) -> list[Result]:
         base = pkg / "snowflake"
@@ -902,7 +1110,7 @@ class SnowflakeConnector(SnowflakeExtrasMixin, Connector):
             try:
                 n, h = self._fingerprint(t["fq"])
             except Exception as e:
-                R.append(Result("table", t["fq"], FAILED, f"missing in new account: {first_line(e)}"))
+                R.append(self.fail("table", t["fq"], e, "missing in new account: "))
                 continue
             if t.get("columns") and self._columns(t["fq"]) != t["columns"]:
                 R.append(Result("table", t["fq"], FAILED, "column names/types differ from the old table"))

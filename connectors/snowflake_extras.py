@@ -144,7 +144,7 @@ class SnowflakeExtrasMixin:
                 params.append({"kind": "account parameter", "name": key, "order": 3,
                                "sql": f"ALTER ACCOUNT SET {key} = {v};"})
         except Exception as e:
-            R.append(Result("account parameters", "SHOW PARAMETERS", FAILED, first_line(e)))
+            R.append(self.fail("account parameters", "SHOW PARAMETERS", e))
         extras += params
         if params:
             R.append(Result("account parameters", f"{len(params)} setting(s)", OK, ", ".join(x["name"] for x in params)[:200]))
@@ -169,7 +169,7 @@ class SnowflakeExtrasMixin:
                     extras.append({"kind": t.lower()[:-1], "name": full, "order": order, "sql": ddl})
                     R.append(Result(t.lower()[:-1], full, OK, "captured"))
                 except Exception as e:
-                    R.append(Result(t.lower()[:-1], full, FAILED, first_line(e)))
+                    R.append(self.fail(t.lower()[:-1], full, e))
 
         # things that hold credentials or could lock you out: saved, never applied blindly.
         # The restore report turns each into an exact, ready-to-run command for this account.
@@ -187,7 +187,7 @@ class SnowflakeExtrasMixin:
                 (base / "network_policies" / f"{safe_name(n)}.json").write_text(json.dumps({"name": n, "desc": desc}, indent=2, default=str))
                 R.append(Result("network policy", n, OK, "saved, not applied automatically (wrong IPs would lock you out)"))
             except Exception as e:
-                R.append(Result("network policy", n, FAILED, first_line(e)))
+                R.append(self.fail("network policy", n, e))
         if census.get("SHARES"):
             for r in self.q("SHOW SHARES"):
                 if r["name"] in census["SHARES"]:
@@ -249,7 +249,7 @@ class SnowflakeExtrasMixin:
                                     f"{len(files)} file(s) saved" if files else
                                     "no files found via SQL - download it from Snowsight"))
                 except Exception as e:
-                    R.append(Result(kind, full, FAILED, first_line(e)))
+                    R.append(self.fail(kind, full, e))
         (base / "apps.json").write_text(json.dumps(apps, indent=2))
         R.append(Result("dashboards", "Snowsight dashboards", SKIPPED,
                         "dashboards have no export API - their charts' SQL is in your query history backup"))
